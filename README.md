@@ -16,7 +16,7 @@ make all
 ./server
 ```
 
-### 3. Start the client request with the command formats (get, set, del)
+### 3. Start the client request with the command formats (get, set, del, keys)
 
 #### get the value from key (something)
 ```
@@ -31,4 +31,9 @@ make all
 #### delele the key (something) from the database
 ```
 ./client del something
+```
+
+#### return all the keys from the database
+```
+./client keys
 ```

@@ -328,7 +328,7 @@ static void do_keys(std::vector<std::string> &, Buffer &out)
     hm_foreach(&g_data.db, &cb_keys, (void *)&out);
 }
 
-// process commands for get, set, or del
+// process commands for get, set, del, or key
 static void do_request(std::vector <std::string> &cmd, Buffer &out)
 {
     if(cmd.size() == 2 && cmd[0] == "get") 
