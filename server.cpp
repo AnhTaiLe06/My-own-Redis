@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <math.h>
 // system
+#include <time.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -21,6 +22,7 @@
 #include "hashtable.h"
 #include "common.h"
 #include "zset.h"
+#include "list.h"
 
 typedef std::vector <uint8_t> Buffer;
 
@@ -39,6 +41,12 @@ static void die(const char *msg)
     int err = errno;
     fprintf(stderr, "[%d] %s\n", err, msg);
     abort();
+}
+
+static uint64_t get_monotonic_msec() {
+    struct timespec tv = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &tv);
+    return uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_nsec) / 1000000ULL;
 }
 
 static void fd_set_nb(int fd)
@@ -78,6 +86,9 @@ struct Conn
     // buffered input and output
     Buffer incoming; // data from the socket for the protocal parser to work on
     Buffer outgoing; // generate respone that are written to the socket
+    // timer
+    uint64_t last_active_ms = 0;
+    DList idle_node;
 };
 
 // error code for TAG_ERR
@@ -171,6 +182,15 @@ static void out_end_arr(Buffer &out, size_t ctx, uint32_t n) {
     memcpy(&out[ctx], &n, 4);
 }
 
+static struct 
+{
+    HMap db;
+    // a map of all client connections, keyed by fd
+    std::vector<Conn *> fd2conn;
+    // timers for idle connections
+    DList idle_list;
+}g_data;
+
 // application callback when the listening socket is ready to read or write
 static Conn *handle_accept(int fd)
 {
@@ -192,11 +212,30 @@ static Conn *handle_accept(int fd)
     fd_set_nb(connfd);
 
     // create a `struct Conn`
-    Conn *con = new Conn();
-    con->fd = connfd;
-    con->want_read = true;
-    return con;
+    Conn *conn = new Conn();
+    conn->fd = connfd;
+    conn->want_read = true;
+    conn->last_active_ms = get_monotonic_msec();
+    DList_insert_before(&g_data.idle_list, &conn->idle_node);
+
+    // put it into the map
+    if (g_data.fd2conn.size() <= (size_t)conn->fd) {
+        g_data.fd2conn.resize(conn->fd + 1);
+    }
+    assert(!g_data.fd2conn[conn->fd]);
+    g_data.fd2conn[conn->fd] = conn;
+
+    return 0;
 }
+
+static void conn_destroy(Conn *conn) {
+    (void)close(conn->fd);
+    g_data.fd2conn[conn->fd] = NULL;
+    DList_detach(&conn->idle_node);
+    delete conn;
+}
+
+const size_t k_max_args = 200 * 1000;
 
 static bool read_u32(const uint8_t *&cur, const uint8_t *end, uint32_t &out)
 {
@@ -235,11 +274,6 @@ static int32_t parse_req(const uint8_t *data, size_t size, std::vector <std::str
     if(data != end) return -1; // trailing garbage
     return 0;
 }
-
-static struct 
-{
-    HMap db;
-}g_data;
 
 struct Entry
 {
@@ -635,8 +669,41 @@ static void handle_read(Conn *conn)
     // else: want read
 }
 
+const uint64_t k_idle_timeout_ms = 5 * 1000;
+
+static int32_t next_timer_ms() {
+    if (DList_empty(&g_data.idle_list)) {
+        return -1;  // no timers, no timeouts
+    }
+
+    uint64_t now_ms = get_monotonic_msec();
+    Conn *conn = container_of(g_data.idle_list.next, Conn, idle_node);
+    uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
+    if (next_ms <= now_ms) {
+        return 0;   // missed?
+    }
+    return (int32_t)(next_ms - now_ms);
+}
+
+static void process_timers() {
+    uint64_t now_ms = get_monotonic_msec();
+    while (!DList_empty(&g_data.idle_list)) {
+        Conn *conn = container_of(g_data.idle_list.next, Conn, idle_node);
+        uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
+        if (next_ms >= now_ms) {
+            break;  // not expired
+        }
+
+        fprintf(stderr, "removing idle connection: %d\n", conn->fd);
+        conn_destroy(conn);
+    }
+}
+
 int main()
 {
+    // initiallize
+    DList_init(&g_data.idle_list);
+
     // initiallize IPtype and protocol type
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if(fd < 0)
@@ -670,7 +737,8 @@ int main()
     }
     
     // a map of all client connections, keyed by fd
-    std::vector <Conn *> fd2conn;
+    // std::vector <Conn *> fd2conn; store in Conn (g_data) instead
+
     // the event loop
     std::vector <struct pollfd> poll_args;
     while(true)
@@ -681,7 +749,7 @@ int main()
         struct pollfd pfd = {fd, POLLIN, 0};
         poll_args.push_back(pfd);
         // the rest are connection sockets
-        for(Conn *conn : fd2conn)
+        for(Conn *conn : g_data.fd2conn)
         {
             if(!conn)continue;
             // always poll() for error
@@ -699,35 +767,35 @@ int main()
         }
 
         // wait for readiness
-        int rv = poll(poll_args.data(), (nfds_t)poll_args.size(), -1);
-        if(rv < 0 && errno == EINTR) 
-        {
+        int32_t timeout_ms = next_timer_ms();
+        int rv = poll(poll_args.data(), (nfds_t)poll_args.size(), timeout_ms);
+        if(rv < 0 && errno == EINTR) {
             continue;   // not an error
         }
-        if(rv < 0) 
-        {
+        if(rv < 0) {
             die("poll");
         }
 
         // handle listenning socket
-        if(poll_args[0].revents)
-        {
-            if(Conn *conn = handle_accept(fd))
-            {
-                // put it into the map
-                if(fd2conn.size() <= (size_t)conn->fd)fd2conn.resize(conn->fd + 1);
-                assert(!fd2conn[conn->fd]);
-                fd2conn[conn->fd] = conn;
-            }
+        if(poll_args[0].revents) {
+            handle_accept(fd);
         }
 
         // handle connection socket
         for(size_t i = 1; i < poll_args.size(); i++) // skip the first because the first one is not client address
         {
             uint32_t ready = poll_args[i].revents;
-            if(ready == 0) continue;
+
+            if(ready == 0)
+                continue;
             
-            Conn *conn = fd2conn[poll_args[i].fd];
+            Conn *conn = g_data.fd2conn[poll_args[i].fd];
+
+            // update the idle timer by moving conn to the end of the list
+            conn->last_active_ms = get_monotonic_msec();
+            DList_detach(&conn->idle_node);
+            DList_insert_before(&g_data.idle_list, &conn->idle_node);
+
             if(ready & POLLIN)
             {
                 assert(conn->want_read);
@@ -740,13 +808,13 @@ int main()
             }
 
             // close socket from error or application logic
-            if((ready & POLLERR) || conn->want_close)
-            {
-                (void)close(conn->fd);
-                fd2conn[conn->fd] = NULL;
-                delete conn;
+            if((ready & POLLERR) || conn->want_close) {
+                conn_destroy(conn);
             }
         } // for each connection sockets
+
+        // handle timers
+        process_timers();
     } // event loop
     
     return 0;
