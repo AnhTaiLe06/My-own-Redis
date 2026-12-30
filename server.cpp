@@ -182,15 +182,6 @@ static void out_end_arr(Buffer &out, size_t ctx, uint32_t n) {
     memcpy(&out[ctx], &n, 4);
 }
 
-static struct 
-{
-    HMap db;
-    // a map of all client connections, keyed by fd
-    std::vector<Conn *> fd2conn;
-    // timers for idle connections
-    DList idle_list;
-}g_data;
-
 // application callback when the listening socket is ready to read or write
 static Conn *handle_accept(int fd)
 {
@@ -274,6 +265,15 @@ static int32_t parse_req(const uint8_t *data, size_t size, std::vector <std::str
     if(data != end) return -1; // trailing garbage
     return 0;
 }
+
+static struct 
+{
+    HMap db;
+    // a map of all client connections, keyed by fd
+    std::vector<Conn *> fd2conn;
+    // timers for idle connections
+    DList idle_list;
+}g_data;
 
 struct Entry
 {
@@ -737,8 +737,7 @@ int main()
     }
     
     // a map of all client connections, keyed by fd
-    // std::vector <Conn *> fd2conn; store in Conn (g_data) instead
-
+    std::vector <Conn *> fd2conn;
     // the event loop
     std::vector <struct pollfd> poll_args;
     while(true)
@@ -749,7 +748,7 @@ int main()
         struct pollfd pfd = {fd, POLLIN, 0};
         poll_args.push_back(pfd);
         // the rest are connection sockets
-        for(Conn *conn : g_data.fd2conn)
+        for(Conn *conn : fd2conn)
         {
             if(!conn)continue;
             // always poll() for error
@@ -789,7 +788,7 @@ int main()
             if(ready == 0)
                 continue;
             
-            Conn *conn = g_data.fd2conn[poll_args[i].fd];
+            Conn *conn = fd2conn[poll_args[i].fd];
 
             // update the idle timer by moving conn to the end of the list
             conn->last_active_ms = get_monotonic_msec();
@@ -808,8 +807,11 @@ int main()
             }
 
             // close socket from error or application logic
-            if((ready & POLLERR) || conn->want_close) {
-                conn_destroy(conn);
+            if((ready & POLLERR) || conn->want_close)
+            {
+                (void)close(conn->fd);
+                fd2conn[conn->fd] = NULL;
+                delete conn;
             }
         } // for each connection sockets
 
