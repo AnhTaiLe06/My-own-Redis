@@ -1,38 +1,81 @@
-CC = g++
-CFLAGS = -Wall -Wextra -O2 -g
-SRC = server client test_avl test_offset
+CXX := g++
+CXXFLAGS := -Wall -Wextra -O2 -g -Iinclude
 
-.PHONY: all strace test clean
+BUILD_DIR := build
+SRC_DIR := src
+TEST_DIR := tests
 
-all: $(SRC)
+SERVER :=  $(BUILD_DIR)/server
+CLIENT := $(BUILD_DIR)/client
+TEST_AVL := $(BUILD_DIR)/test_avl
+TEST_OFF := $(BUILD_DIR)/test_offset
+WRITE_BIN := $(BUILD_DIR)/server_write_test
 
-strace:
-	strace ./server >/dev/null
+CORE_OBJS := $(BUILD_DIR)/$(SRC_DIR)/hashtable.o \
+             $(BUILD_DIR)/$(SRC_DIR)/avl.o \
+             $(BUILD_DIR)/$(SRC_DIR)/zset.o
 
-server: server.cpp hashtable.cpp avl.cpp zset.cpp
-	$(CC) $(CFLAGS) $^ -o $@
+.PHONY: all strace test test-cmds test-timers test-write clean
 
-client: client.cpp
-	$(CC) $(CFLAGS) $^ -o $@
+all: $(SERVER) $(CLIENT) $(TEST_AVL) $(TEST_OFF)
 
-test_avl: test_avl.cpp avl.cpp
-	$(CC) $(CFLAGS) $^ -o $@
+$(BUILD_DIR)/$(SRC_DIR)/%.o: $(SRC_DIR)/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-test_offset: test_offset.cpp avl.cpp
-	$(CC) $(CFLAGS) $^ -o $@
+$(SERVER): server.cpp $(CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# Dedicated test binary: renames server.cpp's main() and enables the write-timeout hook
+$(WRITE_BIN): server.cpp $(CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Dmain=server_main -DTEST_WRITE_TIMEOUT -c server.cpp -o $(BUILD_DIR)/server_write_test.o
+	$(CXX) $(CXXFLAGS) $(TEST_DIR)/write_timeout_main.cpp $(BUILD_DIR)/server_write_test.o $(CORE_OBJS) -o $@
+
+$(CLIENT): client.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(TEST_AVL): $(TEST_DIR)/test_avl.cpp $(BUILD_DIR)/$(SRC_DIR)/avl.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(TEST_OFF): $(TEST_DIR)/test_offset.cpp $(BUILD_DIR)/$(SRC_DIR)/avl.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+strace: $(SERVER)
+	strace $(SERVER) >/dev/null
+
+test: all test-cmds test-timers test-write
 
 # trap ... EXIT: Guarantees ./server is killed as soon as python3 ./test_cmds.py finishes or asserts, 
 # so the next make test starts with an empty g_data.db
 # sleep 0.2: Gives the socket a moment to bind() and listen() before Python connects 
 # (if your ./server takes longer to start, you can replace that with a tiny port-ready retry loop in the shell snippet).
-test: all
-	./test_avl
-	./test_offset
-	@./server >/tmp/redis_test_server.log 2>&1 & \
+test-cmds: $(SERVER)
+	$(TEST_AVL)
+	$(TEST_OFF)
+	@$(SERVER) >/tmp/redis_test_cmds.log 2>&1 & \
 	SERVER_PID=$$!; \
 	trap 'kill $$SERVER_PID 2>/dev/null || true; wait $$SERVER_PID 2>/dev/null || true' EXIT; \
 	sleep 0.2; \
-	python3 ./test_cmds.py
+	python3 $(TEST_DIR)/test_cmds.py
+
+test-timers: $(SERVER)
+	@$(SERVER) >/tmp/redis_test_timers.log 2>&1 & \
+	SERVER_PID=$$!; \
+	trap 'kill $$SERVER_PID 2>/dev/null || true; wait $$SERVER_PID 2>/dev/null || true' EXIT; \
+	sleep 0.2; \
+	python3 $(TEST_DIR)/test_timers.py
+
+test-write: $(WRITE_BIN)
+	@$(WRITE_BIN) >/tmp/redis_test_write.log 2>&1 & \
+	SERVER_PID=$$!; \
+	trap 'kill $$SERVER_PID 2>/dev/null || true; wait $$SERVER_PID 2>/dev/null || true' EXIT; \
+	sleep 0.2; \
+	python3 $(TEST_DIR)/test_write_timeout.py
 
 clean:
-	rm -f $(SRC) test
+	rm -rf $(BUILD_DIR) /tmp/redis_test_*.log

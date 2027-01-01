@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
 
+import os
+from pathlib import Path
+import shlex
+import subprocess
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+CLIENT_BIN = os.environ.get("CLIENT_BIN", str(ROOT_DIR / "build" / "client"))
 
 CASES = r'''
 $ ./client zscore asdf n1
@@ -41,10 +48,6 @@ $ ./client zquery zset 1 "" 0 10
 (arr) end
 '''
 
-
-import shlex
-import subprocess
-
 cmds = []
 outputs = []
 lines = CASES.splitlines()
@@ -53,7 +56,10 @@ for x in lines:
     if not x:
         continue
     if x.startswith('$ '):
-        cmds.append(x[2:])
+        raw_cmd = x[2:]
+        if raw_cmd.startswith('./client '):
+            raw_cmd = f'{shlex.quote(CLIENT_BIN)} ' + raw_cmd[len('./client '):]
+        cmds.append(raw_cmd)
         outputs.append('')
     else:
         outputs[-1] = outputs[-1] + x + '\n'

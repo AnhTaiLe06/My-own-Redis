@@ -1,8 +1,19 @@
 # My Own Redis
 
-I built a Redis server which can receive a message from a client and send a message back
+A C++ Redis-like server implementation featuring a nonblocking event loop, intrusive data structures, sorted sets (`zset` backed by an AVL tree and hash table), and idle/read/write timeout tracking.
 
----
+## Project Structure
+
+```text
+.
+├── Makefile
+├── README.md
+├── server.cpp
+├── client.cpp
+├── include/          # Header files
+├── src/              # Implementation files (.cpp)
+├── tests/            # Unit, command, timer, and write-timeout tests
+└── build/            # Generated binaries, objects, and test server binary
 
 ## Usage
 
@@ -13,64 +24,82 @@ make all
 
 ### 2. Start the server for receiving messages 
 ```
-./server
+./build/server
 ```
 
-### 3. Start the client request with the command formats (get, set, del, keys)
+### 3. Send client requests
 
-#### get the value from key (something)
+#### Get the value for a key
 ```
-./client get something
-```
-
-#### set the value (1) for key (something)
-```
-./client set something 1
+./build/client get something
 ```
 
-#### delele the key (something) from the database
+#### Set a value for a key
 ```
-./client del something
-```
-
-#### return all the keys from the database
-```
-./client keys
+./build/client set something 1
 ```
 
-#### add or update a member score in a sorted set
+#### List all keys in the database
 ```
-./client zadd leaderboard 100 alice
-```
-
-#### get the score of a member in a sorted set
-```
-./client zscore leaderboard alice
+./build/client keys
 ```
 
-#### remove a member from a sorted set
+#### Delete a key from the database
 ```
-./client zrem leaderboard alice
+./build/client del something
 ```
 
-#### range-query a sorted set starting from (score, name) with offset and limit
+#### Add or update a member score in a sorted set
 ```
-./client zquery leaderboard 100 alice 0 10
+./build/client zadd leaderboard 100 alice
+```
+
+#### Get the score of a member in a sorted set
+```
+./build/client zscore leaderboard alice
+```
+
+#### Remove a member from a sorted set
+```
+./build/client zrem leaderboard alice
+```
+
+#### Range-query a sorted set starting from `(score, name)` with offset and limit
+```
+./build/client zquery leaderboard 100 alice 0 10
 ```
 
 ## Makefile Usage
 
-### Create executable files
+### Build all binaries (`build/server`, `build/client`, `build/test_avl`, `build/test_offset`)
 ```
 make all
 ```
 
-### Run all the tests for the codes
+### Run the full test suite (`test-cmds`, `test-timers`, `test-write`)
 ```
 make test
 ```
 
-### Clear all the executable files
+Run individual test targets
+```
+make test-cmds     # Unit tests + tests/test_cmds.py
+make test-timers   # tests/test_timers.py against build/server
+make test-write    # Builds server_write_test (-Dmain=server_main -DTEST_WRITE_TIMEOUT) and runs tests/test_write_timeout.py
+```
+
+Inspect server syscalls
+```
+make strace
+```
+
+### Clean build artifacts and test logs
 ```
 make clean
 ```
+
+## Testing Notes
+
+* `tests/test_cmds.py` defaults to `build/client` (and honors `CLIENT_BIN` if overridden).
+* `make test-write` compiles a test-only server wrapper (`tests/write_timeout_main.cpp`) with `-Dmain=server_main -DTEST_WRITE_TIMEOUT` so stalled-write timeout handling can be verified without altering normal `build/server` behavior.
+* Server logs from `make test` targets are written to `/tmp/redis_test_*.log` (or `.out`/`.err`).
