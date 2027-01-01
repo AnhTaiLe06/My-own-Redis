@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <netinet/ip.h>
 // C++
+#include <algorithm>
 #include <vector>
 #include <string>
 #include <map>
@@ -88,7 +89,11 @@ struct Conn
     Buffer outgoing; // generate respone that are written to the socket
     // timer
     uint64_t last_active_ms = 0;
+    uint64_t last_read_ms = 0;
+    uint64_t last_write_ms = 0;
     DList idle_node;
+    DList read_node;
+    DList write_node;
 };
 
 // error code for TAG_ERR
@@ -189,18 +194,18 @@ static struct
     std::vector<Conn *> fd2conn;
     // timers for idle connections
     DList idle_list;
+    DList read_idle_list;
+    DList write_idle_list;
 }g_data;
 
 // application callback when the listening socket is ready to read or write
-static Conn *handle_accept(int fd)
-{
+static int32_t handle_accept(int fd) {
     struct sockaddr_in client_addr = {};
     socklen_t addrlen = sizeof(client_addr); // equals 16 bytes
     int connfd = accept(fd, (struct sockaddr *)&client_addr, &addrlen); // if accept() run, it overwrites the zeros inside client_addr memory with the client's actual IP and port.
-    if(connfd < 0)
-    {
+    if(connfd < 0) {
         msg_errno("accept() error");
-        return NULL;
+        return -1;
     }
     uint32_t ip = client_addr.sin_addr.s_addr;
     fprintf(stderr, "new client from %u.%u.%u.%u:%u\n",
@@ -215,8 +220,9 @@ static Conn *handle_accept(int fd)
     Conn *conn = new Conn();
     conn->fd = connfd;
     conn->want_read = true;
-    conn->last_active_ms = get_monotonic_msec();
+    conn->last_active_ms = conn->last_read_ms = conn->last_write_ms = get_monotonic_msec();
     DList_insert_before(&g_data.idle_list, &conn->idle_node);
+    DList_insert_before(&g_data.read_idle_list, &conn->read_node);
 
     // put it into the map
     if (g_data.fd2conn.size() <= (size_t)conn->fd) {
@@ -225,6 +231,13 @@ static Conn *handle_accept(int fd)
     assert(!g_data.fd2conn[conn->fd]);
     g_data.fd2conn[conn->fd] = conn;
 
+#ifdef TEST_WRITE_TIMEOUT
+    out_str(conn->outgoing, "stalled", 7);
+    conn->want_read = false;
+    conn->want_write = true;
+    conn->last_write_ms = get_monotonic_msec();
+    DList_touch(&g_data.write_idle_list, &conn->write_node);
+#endif
     return 0;
 }
 
@@ -232,6 +245,8 @@ static void conn_destroy(Conn *conn) {
     (void)close(conn->fd);
     g_data.fd2conn[conn->fd] = NULL;
     DList_detach(&conn->idle_node);
+    DList_detach(&conn->read_node);
+    DList_detach(&conn->write_node);
     delete conn;
 }
 
@@ -607,6 +622,11 @@ static bool try_one_request(Conn *conn)
 static void handle_write(Conn *conn)
 {
     assert(conn->outgoing.size() > 0);
+    if(!conn->write_node.prev) { // not yet in write_idle_list
+        conn->last_write_ms = get_monotonic_msec();
+        DList_touch(&g_data.write_idle_list, &conn->write_node);
+    }
+
     ssize_t rv = write(conn->fd, &conn->outgoing[0], conn->outgoing.size());
 
     if(rv < 0 && errno == EAGAIN) return; // actually not ready
@@ -621,16 +641,24 @@ static void handle_write(Conn *conn)
     buf_consume(conn->outgoing, (size_t)rv);
 
     // update the readiness intention
-    if(conn->outgoing.size() == 0) // all data written
-    {
+    if(conn->outgoing.size() == 0) { // all data written
         conn->want_read = true;
         conn->want_write = false;
-    } // else: want write
+        conn->last_write_ms = get_monotonic_msec();
+        DList_detach(&conn->write_node); // want->write is false => detach the write_node
+    } else { // else: want write
+        conn->last_write_ms = get_monotonic_msec();
+        DList_touch(&g_data.write_idle_list, &conn->write_node);
+    }
 }
 
 // application callback when the socket readable
 static void handle_read(Conn *conn)
 {
+    if(!conn->read_node.prev) { // not yet in idle_read_list
+        conn->last_read_ms = get_monotonic_msec();
+        DList_insert_before(&g_data.read_idle_list, &conn->read_node);
+    }
     // read some data
     uint8_t buf[64 * 1024];
     ssize_t rv = read(conn->fd, buf, sizeof(buf));
@@ -658,30 +686,50 @@ static void handle_read(Conn *conn)
     while(try_one_request(conn)) {}
 
     // update the readiness intention
-    if(conn->outgoing.size() > 0) // has a respone
-    {
+    if(conn->outgoing.size() > 0) { // has a respone
         conn->want_read = false;
         conn->want_write = true;
         // The socket is likely ready to write in a request-response protocol,
         // try to write it without waiting for the next iteration
+        DList_detach(&conn->read_node);  // because want_read is false
         return handle_write(conn);
+    } else { // else: want read
+        conn->last_read_ms = get_monotonic_msec();
+        DList_touch(&g_data.read_idle_list, &conn->read_node);
     }
-    // else: want read
 }
 
-const uint64_t k_idle_timeout_ms = 5 * 1000;
+const uint64_t k_idle_timeout_ms = 10 * 1000;
+const uint64_t k_read_timeout_ms = 5 * 1000;
+const uint64_t k_write_timeout_ms = 2 * 1000;
 
 static int32_t next_timer_ms() {
-    if (DList_empty(&g_data.idle_list)) {
+    if (DList_empty(&g_data.idle_list) && DList_empty(&g_data.read_idle_list) && DList_empty(&g_data.write_idle_list)) {
         return -1;  // no timers, no timeouts
     }
 
     uint64_t now_ms = get_monotonic_msec();
-    Conn *conn = container_of(g_data.idle_list.next, Conn, idle_node);
-    uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
+    uint64_t next_ms = UINT64_MAX;
+
+    if(!DList_empty(&g_data.idle_list)) {
+        Conn *conn = container_of(g_data.idle_list.next, Conn, idle_node);
+        next_ms = std::min(next_ms, conn->last_active_ms + k_idle_timeout_ms);
+    }
+
+    if(!DList_empty(&g_data.read_idle_list)) {
+        Conn *conn = container_of(g_data.read_idle_list.next, Conn, read_node);
+        next_ms = std::min(next_ms, conn->last_read_ms + k_read_timeout_ms);
+    }
+
+    if(!DList_empty(&g_data.write_idle_list)) {
+        Conn *conn = container_of(g_data.write_idle_list.next, Conn, write_node);
+        next_ms = std::min(next_ms, conn->last_write_ms + k_write_timeout_ms);
+    }
+
     if (next_ms <= now_ms) {
         return 0;   // missed?
     }
+
     return (int32_t)(next_ms - now_ms);
 }
 
@@ -690,11 +738,33 @@ static void process_timers() {
     while (!DList_empty(&g_data.idle_list)) {
         Conn *conn = container_of(g_data.idle_list.next, Conn, idle_node);
         uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
-        if (next_ms >= now_ms) {
+        if (next_ms > now_ms) {
             break;  // not expired
         }
 
         fprintf(stderr, "removing idle connection: %d\n", conn->fd);
+        conn_destroy(conn);
+    }
+
+    while (!DList_empty(&g_data.read_idle_list)) {
+        Conn *conn = container_of(g_data.read_idle_list.next, Conn, read_node);
+        uint64_t next_ms = conn->last_read_ms + k_read_timeout_ms;
+        if (next_ms > now_ms) {
+            break;  // not expired
+        }
+
+        fprintf(stderr, "removing read idle connection: %d\n", conn->fd);
+        conn_destroy(conn);
+    }
+
+    while (!DList_empty(&g_data.write_idle_list)) {
+        Conn *conn = container_of(g_data.write_idle_list.next, Conn, write_node);
+        uint64_t next_ms = conn->last_write_ms + k_write_timeout_ms;
+        if (next_ms > now_ms) {
+            break;  // not expired
+        }
+
+        fprintf(stderr, "removing write idle connection: %d\n", conn->fd);
         conn_destroy(conn);
     }
 }
@@ -703,6 +773,8 @@ int main()
 {
     // initiallize
     DList_init(&g_data.idle_list);
+    DList_init(&g_data.read_idle_list);
+    DList_init(&g_data.write_idle_list);
 
     // initiallize IPtype and protocol type
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -741,8 +813,7 @@ int main()
 
     // the event loop
     std::vector <struct pollfd> poll_args;
-    while(true)
-    {
+    while(true) {
         // prepare step
         poll_args.clear();
         // put the listening sockets in the first position
@@ -796,15 +867,15 @@ int main()
             DList_detach(&conn->idle_node);
             DList_insert_before(&g_data.idle_list, &conn->idle_node);
 
-            if(ready & POLLIN)
-            {
+            if(ready & POLLIN) {
                 assert(conn->want_read);
                 handle_read(conn);
             }
-            if(ready & POLLOUT)
-            {
+            if(ready & POLLOUT) {
                 assert(conn->want_write);
+            #ifndef TEST_WRITE_TIMEOUT
                 handle_write(conn);
+            #endif
             }
 
             // close socket from error or application logic
