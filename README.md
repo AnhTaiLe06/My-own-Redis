@@ -1,6 +1,6 @@
 # My Own Redis
 
-A C++ Redis-like server implementation featuring a nonblocking event loop, intrusive data structures, sorted sets (`zset` backed by an AVL tree and hash table), and idle/read/write timeout tracking.
+A C++ Redis-like server implementation featuring a nonblocking event loop, intrusive data structures, sorted sets (`zset` backed by an AVL tree and hash table), connection idle/read/write timers, and heap-based key expiration (TTL).
 
 ## Project Structure
 
@@ -14,6 +14,7 @@ A C++ Redis-like server implementation featuring a nonblocking event loop, intru
 ├── src/              # Implementation files (.cpp)
 ├── tests/            # Unit, command, timer, and write-timeout tests
 └── build/            # Generated binaries, objects, and test server binary
+```
 
 ## Usage
 
@@ -49,6 +50,16 @@ make all
 ./build/client del something
 ```
 
+#### Set a TTL (in milliseconds) on a key
+```
+./build/client pexpire something 5000
+```
+
+#### Get remaining TTL (in milliseconds) for a key (`-1` = no TTL, `-2` = missing)
+```
+./build/client pttl something
+```
+
 #### Add or update a member score in a sorted set
 ```
 ./build/client zadd leaderboard 100 alice
@@ -71,7 +82,7 @@ make all
 
 ## Makefile Usage
 
-### Build all binaries (`build/server`, `build/client`, `build/test_avl`, `build/test_offset`)
+### Build all binaries (`build/server`, `build/client`, `build/test_avl`, `build/test_offset`, `build/test_heap`)
 ```
 make all
 ```
@@ -101,5 +112,6 @@ make clean
 ## Testing Notes
 
 * `tests/test_cmds.py` defaults to `build/client` (and honors `CLIENT_BIN` if overridden).
+* `tests/test_heap.cpp` links against `build/src/heap.o` to verify min-heap updates, deletions, and index tracking.
 * `make test-write` compiles a test-only server wrapper (`tests/write_timeout_main.cpp`) with `-Dmain=server_main -DTEST_WRITE_TIMEOUT` so stalled-write timeout handling can be verified without altering normal `build/server` behavior.
 * Server logs from `make test` targets are written to `/tmp/redis_test_*.log` (or `.out`/`.err`).
