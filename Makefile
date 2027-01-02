@@ -3,21 +3,24 @@ CXXFLAGS := -Wall -Wextra -O2 -g -Iinclude
 
 BUILD_DIR := build
 SRC_DIR := src
+INC_DIR := include
 TEST_DIR := tests
 
 SERVER :=  $(BUILD_DIR)/server
 CLIENT := $(BUILD_DIR)/client
 TEST_AVL := $(BUILD_DIR)/test_avl
 TEST_OFF := $(BUILD_DIR)/test_offset
+TEST_HEAP := $(BUILD_DIR)/test_heap
 WRITE_BIN := $(BUILD_DIR)/server_write_test
 
 CORE_OBJS := $(BUILD_DIR)/$(SRC_DIR)/hashtable.o \
              $(BUILD_DIR)/$(SRC_DIR)/avl.o \
-             $(BUILD_DIR)/$(SRC_DIR)/zset.o
+             $(BUILD_DIR)/$(SRC_DIR)/zset.o \
+			 $(BUILD_DIR)/$(SRC_DIR)/heap.o
 
 .PHONY: all strace test test-cmds test-timers test-write clean
 
-all: $(SERVER) $(CLIENT) $(TEST_AVL) $(TEST_OFF)
+all: $(SERVER) $(CLIENT) $(TEST_AVL) $(TEST_OFF) $(TEST_HEAP)
 
 $(BUILD_DIR)/$(SRC_DIR)/%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(dir $@)
@@ -45,6 +48,10 @@ $(TEST_OFF): $(TEST_DIR)/test_offset.cpp $(BUILD_DIR)/$(SRC_DIR)/avl.o
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+$(TEST_HEAP): $(TEST_DIR)/test_heap.cpp $(BUILD_DIR)/$(SRC_DIR)/heap.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 strace: $(SERVER)
 	strace $(SERVER) >/dev/null
 
@@ -54,14 +61,15 @@ test: all test-cmds test-timers test-write
 # so the next make test starts with an empty g_data.db
 # sleep 0.2: Gives the socket a moment to bind() and listen() before Python connects 
 # (if your ./server takes longer to start, you can replace that with a tiny port-ready retry loop in the shell snippet).
-test-cmds: $(SERVER)
+test-cmds: $(SERVER) $(CLIENT) $(TEST_AVL) $(TEST_OFF) $(TEST_HEAP)
 	$(TEST_AVL)
 	$(TEST_OFF)
+	$(TEST_HEAP)
 	@$(SERVER) >/tmp/redis_test_cmds.log 2>&1 & \
 	SERVER_PID=$$!; \
 	trap 'kill $$SERVER_PID 2>/dev/null || true; wait $$SERVER_PID 2>/dev/null || true' EXIT; \
 	sleep 0.2; \
-	python3 $(TEST_DIR)/test_cmds.py
+	CLIENT_BIN=$(CLIENT) SERVER_BIN=$(SERVER) python3 $(TEST_DIR)/test_cmds.py
 
 test-timers: $(SERVER)
 	@$(SERVER) >/tmp/redis_test_timers.log 2>&1 & \

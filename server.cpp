@@ -24,6 +24,7 @@
 #include "common.h"
 #include "zset.h"
 #include "list.h"
+#include "heap.h"
 
 typedef std::vector <uint8_t> Buffer;
 
@@ -196,6 +197,8 @@ static struct
     DList idle_list;
     DList read_idle_list;
     DList write_idle_list;
+    // timers for TTLs (keys)
+    std::vector<HeapItem> heap;
 }g_data;
 
 // application callback when the listening socket is ready to read or write
@@ -286,14 +289,19 @@ static int32_t parse_req(const uint8_t *data, size_t size, std::vector <std::str
         if(!read_str(data, end, len, out.back())) return -1;
     }
 
-    if(data != end) return -1; // trailing garbage
+    if(data != end) 
+        return -1; // trailing garbage
+    
     return 0;
 }
 
+// KV pair for the top-level hashtable
 struct Entry
 {
     struct HNode node; // hashtable node
     std::string key;
+    // for TTL
+    size_t heap_idx = -1;   // array index to the heap item
     // value
     uint32_t type = 0;
     // one of the following
@@ -314,10 +322,13 @@ static Entry *entry_new(uint32_t type) {
     return ent;
 }
 
+static void entry_set_ttl(Entry *ent, int64_t ttl_ms);
+
 static void entry_del(Entry *ent) {
     if (ent->type == T_ZSET) {
         zset_clear(&ent->zset);
     }
+    entry_set_ttl(ent, -1); // remove from the heap data structure
     delete ent;
 }
 
@@ -393,6 +404,86 @@ static void do_del(std::vector <std::string> &cmd, Buffer &out)
     return out_int(out, node ? 1 : 0);
 }
 
+static void heap_delete(std::vector<HeapItem> &a, size_t pos) {
+    // swap the erased item with the last item
+    a[pos] = a.back();
+    a.pop_back();
+    // update the swapped item
+    if (pos < a.size()) {
+        heap_update(a.data(), pos, a.size());
+    }
+}
+
+static void heap_upsert(std::vector<HeapItem> &a, size_t pos, HeapItem t) {
+    if (pos < a.size()) {
+        a[pos] = t;         // update an existing item
+    } else {
+        pos = a.size();
+        a.push_back(t);     // or add a new item
+    }
+    heap_update(a.data(), pos, a.size());
+}
+
+// set or remove the TTL
+static void entry_set_ttl(Entry *ent, int64_t ttl_ms) {
+    if (ttl_ms < 0 && ent->heap_idx != (size_t)-1) {
+        // setting a negative TTL means removing the TTL
+        heap_delete(g_data.heap, ent->heap_idx);
+        ent->heap_idx = -1;
+    } else if (ttl_ms >= 0) {
+        // add or update the heap data structure
+        uint64_t expire_at = get_monotonic_msec() + (uint64_t)ttl_ms;
+        HeapItem item = {expire_at, &ent->heap_idx};
+        heap_upsert(g_data.heap, ent->heap_idx, item);
+    }
+}
+
+static bool str2int(const std::string &s, int64_t &out) {
+    char *endp = NULL;
+    out = strtoll(s.c_str(), &endp, 10);
+    return endp == s.c_str() + s.size();
+}
+
+// PEXPIRE key ttl_ms
+static void do_expire(std::vector<std::string> &cmd, Buffer &out) {
+    int64_t ttl_ms = 0;
+    if (!str2int(cmd[2], ttl_ms) || ttl_ms < 0) {
+        return out_err(out, ERR_BAD_ARG, "expect non-negative int64");
+    }
+
+    LookupKey key;
+    key.key.swap(cmd[1]);
+    key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+
+    HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+    if (node) {
+        Entry *ent = container_of(node, Entry, node);
+        entry_set_ttl(ent, ttl_ms);
+    }
+    return out_int(out, node ? 1: 0);
+}
+
+// PTTL key
+static void do_ttl(std::vector<std::string> &cmd, Buffer &out) {
+    LookupKey key;
+    key.key.swap(cmd[1]);
+    key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+
+    HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+    if (!node) {
+        return out_int(out, -2);    // not found
+    }
+
+    Entry *ent = container_of(node, Entry, node);
+    if (ent->heap_idx == (size_t)-1) {
+        return out_int(out, -1);    // no TTL
+    }
+
+    uint64_t expire_at = g_data.heap[ent->heap_idx].val;
+    uint64_t now_ms = get_monotonic_msec();
+    return out_int(out, expire_at > now_ms ? (expire_at - now_ms) : 0);
+}
+
 static bool cb_keys(HNode *node, void *arg) 
 {
     Buffer &out = *(Buffer *)arg;
@@ -411,12 +502,6 @@ static bool str2dbl(const std::string &s, double &out) {
     char *endp = NULL;
     out = strtod(s.c_str(), &endp);
     return endp == s.c_str() + s.size() && !isnan(out);
-}
-
-static bool str2int(const std::string &s, int64_t &out) {
-    char *endp = NULL;
-    out = strtoll(s.c_str(), &endp, 10);
-    return endp == s.c_str() + s.size();
 }
 
 // zadd zset score name
@@ -549,6 +634,10 @@ static void do_request(std::vector <std::string> &cmd, Buffer &out)
         return do_zscore(cmd, out);
     if (cmd.size() == 6 && cmd[0] == "zquery")
         return do_zquery(cmd, out);
+    if (cmd.size() == 3 && cmd[0] == "pexpire")
+        return do_expire(cmd, out);
+    if (cmd.size() == 2 && cmd[0] == "pttl")
+        return do_ttl(cmd, out);
     
     return out_err(out, ERR_UNKNOWN, "invalid command"); // invalid command
 }
@@ -704,7 +793,7 @@ const uint64_t k_read_timeout_ms = 5 * 1000;
 const uint64_t k_write_timeout_ms = 2 * 1000;
 
 static int32_t next_timer_ms() {
-    if (DList_empty(&g_data.idle_list) && DList_empty(&g_data.read_idle_list) && DList_empty(&g_data.write_idle_list)) {
+    if (DList_empty(&g_data.idle_list) && DList_empty(&g_data.read_idle_list) && DList_empty(&g_data.write_idle_list) && g_data.heap.empty()) {
         return -1;  // no timers, no timeouts
     }
 
@@ -726,11 +815,21 @@ static int32_t next_timer_ms() {
         next_ms = std::min(next_ms, conn->last_write_ms + k_write_timeout_ms);
     }
 
+    // TTL timers using a heap
+    if (!g_data.heap.empty() && g_data.heap[0].val < next_ms) {
+        next_ms = g_data.heap[0].val;
+    }
+
     if (next_ms <= now_ms) {
         return 0;   // missed?
     }
 
-    return (int32_t)(next_ms - now_ms);
+    uint64_t diff = next_ms - now_ms; // handle overflow
+    return diff > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)diff;
+}
+
+static bool hnode_same(HNode *node, HNode *key) {
+    return node == key;
 }
 
 static void process_timers() {
@@ -766,6 +865,23 @@ static void process_timers() {
 
         fprintf(stderr, "removing write idle connection: %d\n", conn->fd);
         conn_destroy(conn);
+    }
+
+    // TTL timers using a heap
+    const size_t k_max_works = 2000;
+    size_t nworks = 0;
+    const std::vector<HeapItem> &heap = g_data.heap;
+    while (!heap.empty() && heap[0].val < now_ms) {
+        Entry *ent = container_of(heap[0].ref, Entry, heap_idx);
+        HNode *node = hm_delete(&g_data.db, &ent->node, &hnode_same);
+        assert(node == &ent->node);
+        // fprintf(stderr, "key expired: %s\n", ent->key.c_str());
+        // delete the key
+        entry_del(ent);
+        if (nworks++ >= k_max_works) {
+            // don't stall the server if too many keys are expiring at once
+            break;
+        }
     }
 }
 
@@ -803,8 +919,7 @@ int main()
 
     // listen to the address
     rv = listen(fd, SOMAXCONN);
-    if(rv)
-    {
+    if(rv) {
         die("listen()");
     }
     
